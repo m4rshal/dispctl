@@ -1,4 +1,4 @@
-use super::{Command, SCALES, scale_step};
+use super::{Command, SCALES, scale_step, Settings};
 use std::{mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use windows_sys::Win32::{Devices::Display::*, Graphics::Gdi::*};
 
@@ -88,19 +88,61 @@ fn select(displays: &[Display], number: Option<u32>) -> Result<&Display, String>
     }).ok_or_else(|| "Display not found; use dispctl list".into())
 }
 
-fn resolution(d: &Display, w: u32, h: u32) -> Result<(), String> {
-    let mut m = mode(d)?;
-    if (m.dmPelsWidth, m.dmPelsHeight) == (w, h) { return Ok(()); }
-    m.dmPelsWidth = w;
-    m.dmPelsHeight = h;
-    m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    let rc = unsafe { ChangeDisplaySettingsExW(d.name.as_ptr(), &m, null_mut(), CDS_TEST, null()) };
-    if rc != DISP_CHANGE_SUCCESSFUL { return Err(format!("Mode rejected: {rc}")); }
-    let rc = unsafe { ChangeDisplaySettingsExW(d.name.as_ptr(), &m, null_mut(), CDS_UPDATEREGISTRY, null()) };
+fn change(d: &Display, m: &DEVMODEW, flags: u32) -> Result<(), String> {
+    let rc = unsafe { ChangeDisplaySettingsExW(d.name.as_ptr(), m, null_mut(), flags, null()) };
     if rc != DISP_CHANGE_SUCCESSFUL { return Err(format!("Mode change failed: {rc}")); }
     Ok(())
 }
-
+fn current_scale(d: &Display) -> Result<u32, String> {
+    let info = dpi_info(d)?;
+    info.current.checked_sub(info.min).and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| SCALES.get(i)).copied().ok_or("Unknown DPI scale".into())
+}
+fn set_scale(d: &Display, p: u32) -> Result<(), String> {
+    let info = dpi_info(d)?;
+    let relative = scale_step(p, info.min, info.max)?;
+    if relative == info.current { return Ok(()); }
+    let mut packet = DpiSet { header: info.header, relative };
+    packet.header.r#type = -4i32 as _;
+    packet.header.size = size_of::<DpiSet>() as u32;
+    let rc = unsafe { DisplayConfigSetDeviceInfo(&packet.header) };
+    if rc != 0 { return Err(format!("DPI change failed: {rc}")); }
+    Ok(())
+}
+pub(super) fn capture(n: Option<u32>) -> Result<Settings, String> {
+    let ds = displays();
+    let d = select(&ds, n)?;
+    let m = mode(d)?;
+    Ok(Settings { res: Some((m.dmPelsWidth, m.dmPelsHeight)), hz: Some(m.dmDisplayFrequency), dpi: Some(current_scale(d)?) })
+}
+pub(super) fn apply(s: Settings, n: Option<u32>) -> Result<(), String> {
+    let ds = displays();
+    let d = select(&ds, n)?;
+    let mut previous = mode(d)?;
+    let mut m = previous;
+    let old_scale = if let Some(p) = s.dpi {
+        let info = dpi_info(d)?;
+        scale_step(p, info.min, info.max)?;
+        Some(current_scale(d)?)
+    } else { None };
+    let mode_changed = s.res.is_some() || s.hz.is_some();
+    if mode_changed {
+        if let Some((w,h)) = s.res { m.dmPelsWidth = w; m.dmPelsHeight = h; }
+        if let Some(hz) = s.hz { m.dmDisplayFrequency = hz; }
+        m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        previous.dmFields = m.dmFields;
+        change(d, &m, CDS_TEST)?;
+        change(d, &m, CDS_UPDATEREGISTRY)?;
+    }
+    if let Some(p) = s.dpi {
+        if let Err(e) = set_scale(d, p) {
+            let rollback_mode = if mode_changed { change(d, &previous, CDS_UPDATEREGISTRY) } else { Ok(()) };
+            let rollback_dpi = old_scale.map_or(Ok(()), |p| set_scale(d,p));
+            return Err(format!("{e}; rollback mode={rollback_mode:?}, dpi={rollback_dpi:?}"));
+        }
+    }
+    Ok(())
+}
 pub(super) fn run(command: Command) -> Result<(), String> {
     let ds = displays();
     match command {
@@ -108,26 +150,24 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             if ds.is_empty() { return Err("No active displays".into()); }
             for d in &ds {
                 let m = mode(d)?;
-                let scale = dpi_info(d).ok().and_then(|i| i.current.checked_sub(i.min))
-                    .and_then(|i| usize::try_from(i).ok()).and_then(|i| SCALES.get(i))
-                    .map_or_else(|| "unknown".into(), |p| format!("{p}%"));
+                let scale = current_scale(d).map_or_else(|_| "unknown".into(), |p| format!("{p}%"));
                 println!("{}{} {}x{} {}Hz DPI={}", name_string(&d.name), if d.primary { " (primary)" } else { "" }, m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency, scale);
             }
             Ok(())
         }
-        Command::Dpi(p, n) => {
-            let d = select(&ds, n)?;
-            let info = dpi_info(d)?;
-            let relative = scale_step(p, info.min, info.max)?;
-            if relative == info.current { return Ok(()); }
-            let mut packet = DpiSet { header: info.header, relative };
-            packet.header.r#type = -4i32 as _;
-            packet.header.size = size_of::<DpiSet>() as u32;
-            let rc = unsafe { DisplayConfigSetDeviceInfo(&packet.header) };
-            if rc != 0 { return Err(format!("DPI change failed: {rc}")); }
+        Command::Modes(n) => {
+            let d = select(&ds,n)?;
+            let mut modes = std::collections::BTreeSet::new();
+            for i in 0.. {
+                let mut m: DEVMODEW = unsafe { zeroed() };
+                m.dmSize = size_of::<DEVMODEW>() as u16;
+                if unsafe { EnumDisplaySettingsW(d.name.as_ptr(), i, &mut m) } == 0 { break; }
+                modes.insert((m.dmPelsWidth,m.dmPelsHeight,m.dmDisplayFrequency));
+            }
+            for (w,h,hz) in modes { println!("{w}x{h}@{hz}Hz"); }
             Ok(())
         }
-        Command::Res(w, h, n) => resolution(select(&ds, n)?, w, h),
+        Command::Apply(s,n) => apply(s,n),
         _ => unreachable!(),
     }
 }
